@@ -1,0 +1,35 @@
+# macOS
+.DS_Store
+**/.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# LTIS runtime artifacts
+LTIS-code/*.db
+LTIS-code/**/*.db
+LTIS-code/.pytest_cache/
+**/ltis_run.db
+
+# LaTeX build debris (keep PDFs that are paper deliverables)
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.bbl
+*.blg
+
+# Unrelated / local-only materials (not LTIS paper artifacts)
+Human-in-the_-Loop_Data_Engineering_for_Federated_AI_Enabling_Trust_in_model_Pipelines.pdf
+KISS_SORCAR.pdf
+Stanford Agentic Reviewer - View Review.pdf
+LTIS_overleaf_package.zip
+LTIS_research_notes.docx

@@ -1,0 +1,4 @@
+{
+  "_comment": "Operator-labeled ground truth for D_t (discovery precision, Table I). Listed here as the set of function names known, by the human backlog owner, to be genuinely buggy at the start of the run -- this is deliberately separate from whatever the discovery step surfaces at runtime.",
+  "known_bugs": ["reverse_words", "count_vowels", "title_case"]
+}

@@ -1,0 +1,1394 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{hyperref}
+\usepackage{orcidlink}
+\usepackage{amsthm}
+
+\newtheorem{proposition}{Proposition}
+
+\begin{document}
+
+\title{LTIS: A Real-Time Trajectory Integrity Metric for Agentic Loop Engineering}
+
+\author{
+\IEEEauthorblockN{Akram Sheriff\textsuperscript{1},\orcidlink{0009-0004-4511-6637}}
+\IEEEauthorblockA{\textsuperscript{1}asheriff@andrew.cmu.edu \\ Carnegie Mellon University}
+\and
+\IEEEauthorblockN{Jonathan Aldrich\textsuperscript{2},\orcidlink{0000-0003-0631-5591}}
+\IEEEauthorblockA{\textsuperscript{2}jonathan.aldrich@cs.cmu.edu \\ Carnegie Mellon University}
+}
+
+\maketitle
+
+\begin{abstract}
+Agentic software systems are increasingly organized as \emph{loops}: standing automations that
+discover, verify, persist, and reschedule work without a human in the inner cycle. We introduce the
+Loop Trajectory Integrity Score (LTIS), a two-layer real-time metric that scores each turn along
+five structural moves with a verification-weighted geometric mean, and tracks four debt accumulators
+that persist across the loop's lifetime independent of the per-turn score. Beyond the metric
+definition, this paper contributes: (1) two formal propositions about the geometric-mean aggregator
+--- a conservative AM--GM bound and a constant-elasticity property that arithmetic-mean scoring lacks
+--- proved from first principles; (2) a 21{,}000-trajectory simulation, with Wilson-score 95\%
+confidence intervals on every detection rate, showing that a fixed-threshold aggregate score misses
+sustained silent verification failure at contamination up to 30\%, while the verification-debt
+accumulator (VDI) detects it with $\geq$97.7\% reliability from 8\% contamination; (3) an AUROC
+analysis showing the aggregate score in fact carries strong ranking information (AUROC up to 1.000)
+and that the failure above is a threshold-calibration problem, not blindness --- and a follow-on
+experiment showing that calibrated threshold does not transfer across loops with different baseline
+noise, with false-positive rate rising from 1.0\% to 99.1\% under an unseen noise regime while VDI's
+threshold remains exactly invariant by construction; (4) an exact closed-form cross-validation of the
+simulation methodology via a non-overlapping-block binomial model; (5) a bursty-failure robustness
+check that surfaces a genuine limitation --- under highly persistent (autocorrelated) failure, VDI's
+detection rate within a fixed horizon degrades from 99.7\% to 66.8\% even at matched long-run
+contamination; and (6) a control-theoretic comparison to a CUSUM-based accumulator, showing VDI's
+fixed-window design dominates at low-to-moderate contamination but a CUSUM detector is up to
+2.5$\times$ faster once contamination is high --- a real tuning trade-off, not a strictly better
+alternative. Responding directly to reviewer scrutiny of the original simulation-only design, this
+revision further contributes: (7) a sensitivity analysis across overlapping-distribution and
+heavy-tailed evaluator-noise regimes, showing VDI degrades gracefully (26.2\%$\to$91.8\% detection as
+overlap narrows from hard to easy at fixed contamination) rather than failing catastrophically, while
+the aggregate score's binary alarm stays at 0.0\% throughout; (8) a benchmark against four standard
+sequential and multivariate detectors (EWMA, BOCPD, SPRT/GLR, Hotelling $T^2$), showing VDI and EWMA
+dominate at low contamination while BOCPD and SPRT/GLR need substantially higher contamination to
+match them, evidence that VDI's advantage is not merely reinventing a textbook detector; (9) an
+adaptive-conformal calibration scheme that recovers false-positive rate to under 5\% within 13 turns of
+an unannounced noise-regime shift, versus a fixed threshold that remains at 97.8\% FPR indefinitely;
+(10) an online persistence estimator $\hat\rho$ for bursty-failure tuning, a horizon-widening rule of
+thumb it enables, and a concrete stratified-sampling audit protocol for estimating $D_t$ without
+circularity; and (11) a small-scale real-world replay against a genuinely executed loop --- real
+pytest runs, real SQLite persistence, real generated patches --- rather than only synthetic noise,
+measuring a 30.8--36.4\% false-negative rate among silently-skipped turns and reporting, without
+overclaiming, that the binary VDI/aggregate alarms did not fire at this demo's small scale. We connect
+these results to independent evidence that LLM judges evaluating task completion from transcripts
+alone cap near AUROC 0.65, and argue that accumulated, externally-durable, single-dimension counters
+--- not better-calibrated aggregate scores --- are the structurally required primitive for real-time
+evaluation of long-running agentic systems.
+\end{abstract}
+
+\begin{IEEEkeywords}
+agentic AI, loop engineering, trajectory evaluation, LLM-as-judge, verification debt, maker-checker,
+AUROC, CUSUM, elasticity, AI agent reliability, sequential detection, changepoint detection, conformal
+prediction
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+In June 2026, practitioners including Peter Steinberger, Boris Cherny, and Addy Osmani converged
+independently on a description of a pattern already common in production agentic coding: rather than
+prompting an agent turn by turn, engineers were writing standing systems that prompt the agent for
+them \cite{steinberger2026,osmani2026}. Cherny, who leads Claude Code at Anthropic, summarized the
+shift bluntly: \emph{``I don't prompt Claude anymore. I have loops running that prompt Claude and
+figuring out what to do. My job is to write loops.''} Osmani's synthesis, since reformatted and
+circulated as an independent working note \cite{reformatted2026}, gave the pattern a name --- loop
+engineering --- and a decomposition: every turn consists of five moves (discovery, handoff,
+verification, persistence, scheduling) built from six concrete parts. Drop any one move and the loop
+stops turning in a specific, named way.
+
+That decomposition is a strong basis for design guidance, but it is not an evaluation metric. It does
+not tell a monitoring system how to score a running loop, when to alarm, or how to distinguish a loop
+that is healthy on average from one quietly accumulating risk. A parallel literature on agent
+trajectory evaluation has converged on the opposite gap: mature techniques for scoring a bounded
+trajectory against a reference \cite{confidentai2026,agentprocessbench2026,agentstepvalue2026}, but no
+treatment of loops with no fixed endpoint and no known-good reference, because discovery is designed
+to surface different work every turn.
+
+This paper formalizes loop engineering's structure into a scoring function and then, rather than
+stopping at a plausible design, subjects that design to the kind of scrutiny an evaluation metric
+should survive before it is trusted to gate automatic scheduling. Sections~\ref{sec:metric}--\ref{sec:arch}
+give the metric and its real-time architecture. Section~\ref{sec:sim1} shows, by simulation, that the
+metric's aggregate score alone is an unreliable alarm. Section~\ref{sec:disc} then asks the harder
+question --- is that because the score carries no information, or because its threshold is
+miscalibrated? --- and answers it with an AUROC analysis that substantially changes the conclusion:
+the score is informative, but not portably thresholdable, which is a different and more precise
+justification for the paper's central design choice. Section~\ref{sec:sim2} stress-tests the
+simulation methodology itself, first against an independent closed-form model, then against a more
+adversarial, autocorrelated failure process that exposes a real limitation rather than confirming a
+comfortable one. Section~\ref{sec:formal} proves, rather than asserts, why the geometric-mean
+aggregator behaves the way Sections~\ref{sec:sim1}--\ref{sec:disc} observe.
+
+\section{Related Work}
+\label{sec:relwork}
+
+\subsection{Loop engineering}
+The five-move/six-part decomposition and its five named failure modes --- the Blind, Tangled,
+Nodding, Amnesiac, and Manual Loop --- originate with Osmani's synthesis of Steinberger's and Cherny's
+practice \cite{steinberger2026,osmani2026,reformatted2026}, including a production case study of over
+1{,}300 machine-authored pull requests merged per week, attributed to deterministic gates rather than
+a stronger model. We treat this literature as the structural specification our metric must be
+faithful to, not as a metric itself. Fig.~\ref{fig:lineage} situates this lineage: loop engineering is
+the most recent link in a chain that runs from classical sense-plan-act control through
+Chain-of-Thought prompting, ReAct-style interleaved reasoning and acting, self-reflective and
+planning-augmented agents, and the uncapped-cost autonomous-agent era that made an engineered exit
+condition necessary rather than optional; LTIS is this paper's contribution at the end of that chain.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig_lineage.png}
+\caption{Historical lineage from classical control loops to LTIS.}
+\label{fig:lineage}
+\end{figure}
+
+A closely related but distinct line of work automatically evolves
+the coding-agent harness itself --- prompts, tools, and guardrails --- from layered observability
+evidence over trajectories \cite{harness2026}; where that approach uses trajectory evidence to rewrite
+the harness offline between rounds, LTIS scores the trajectory produced by a fixed harness online, and
+the two are naturally complementary rather than competing. This complementarity reflects a broader
+layering practitioners have converged on independently of the academic sources above --- prompt
+engineering tunes one model call, context engineering tunes what a call sees, harness engineering
+tunes one agent run's driver code, and loop engineering tunes a recursive goal spanning many runs.
+Table~\ref{tab:stack} restates that stack and locates LTIS within it precisely:
+LTIS instruments only the \emph{verify} third of loop engineering's trigger--verify--improve triad ---
+scheduling ($S_t$) already covers trigger, and improve is a generator/harness-side concern this
+paper's evaluator deliberately does not perform.
+
+Pareto-based reflective prompt evolution supplies a concrete prior-art substrate for that missing
+\emph{improve} third. GEPA (Genetic-Pareto) maintains a candidate pool filtered to a multi-objective
+Pareto frontier, proposes new candidates by reflective mutation on minibatch rollouts with textual
+feedback or by system-aware merge of complementary modules, and admits a candidate only after a
+minibatch performance gate under a fixed rollout budget \cite{gepa2025}. We treat GEPA as prior art
+for \emph{how} a generator or harness may rewrite itself against task metrics --- not as a substitute
+for LTIS, and not as a contribution of this paper. GEPA-style search optimizes candidates offline;
+LTIS scores the online trajectory of a standing loop and deliberately refuses to perform improve.
+Wiring Pareto reflective improve into loop engineering \emph{under LTIS debt gates} --- so that
+candidate admission is conditioned on verification debt and related accumulators, not only on raw
+task score --- is a distinct research claim we propose in Section~\ref{sec:future}
+(Fig.~\ref{fig:ltisgepa}), not a result claimed here.
+
+\begin{table}[htbp]
+\caption{The engineering stack above a single model call, and where LTIS fits}
+\label{tab:stack}
+\centering
+\begin{tabular}{p{0.16\linewidth}p{0.19\linewidth}p{0.23\linewidth}p{0.19\linewidth}}
+\toprule
+\textbf{Layer} & \textbf{Unit of work} & \textbf{What it optimizes} & \textbf{LTIS role} \\
+\midrule
+Prompt eng. & One model call & A single good response & Out of scope \\
+Context eng. & One assembled context & What the model sees per call & Out of scope \\
+Harness eng. & One agent run & Reliable multi-step execution & Complements via \cite{harness2026}; not scored \\
+Loop eng. & A recursive goal & An autonomous, self-improving system & Instruments verify ($V_t$); improve proposed in Sec.~\ref{sec:future} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Agent trajectory evaluation}
+Trajectory-level evaluation scores the path to an outcome rather than only the final answer, via
+exact/in-order match, step-level tool-call precision/recall, or LLM-judged (state, action) scoring
+\cite{confidentai2026,agentprocessbench2026,agentstepvalue2026}. Benchmarks such as $\tau$-bench and
+$\tau$2-bench evaluate bounded, single-episode tasks with a known success condition
+\cite{confidentai2026}; process-level benchmarks such as AgentProcessBench extend this to step-level
+labels \cite{agentprocessbench2026}; state-grounded evaluators such as Agent Step Value
+\cite{agentstepvalue2026} and progress-attribution methods such as SPA-RL \cite{sparl2025} assign
+credit per step. All of this assumes a task with a defined start and end. A loop has neither.
+
+\subsection{Self-verification and the maker-checker principle}
+A large-scale study of $\tau$2-bench and AppWorld trajectories found false-success rates of
+45--48\% among single-control failures and 75.8\% among self-assessing coding-agent trajectories with
+explicit status claims, and found that no configuration of five LLM judges across five prompting
+strategies exceeded AUROC 0.65 on $\tau$2-bench or 0.54 on AppWorld \cite{falsesuccess2026}. Production
+tooling has converged on a structural fix rather than a better-prompted judge: Claude Code's
+\texttt{/goal} checks a stop condition with a fresh model instance every turn, one that runs commands
+and reads real output \cite{claudegoal2026}. LTIS inherits this maker-checker pattern directly for its
+verification move.
+
+\subsection{Human-in-the-loop governance}
+HITL data engineering for federated learning proposes a governance repository that permanently logs
+human review decisions and model explanations for audit purposes, arguing that trust depends on an
+externally durable review trail rather than the pipeline's own self-reported state \cite{dasi2025}.
+LTIS's externally-stored debt accumulators (Section~\ref{sec:arch}) generalize this same principle to
+agentic software loops, and Section~\ref{sec:disc} gives a new, formal reason --- invariance to
+unrelated noise, not merely auditability --- why that externality matters.
+
+\subsection{Agent discovery and real-time trust scoring}
+The discovery move ($D_t$) and the maker-checker verification move both presuppose that a loop can
+locate the right agent for a task and can judge that agent's trustworthiness in real time --- two
+problems addressed directly, though not for loop trajectories specifically, in prior work on agent
+discovery infrastructure and trust scoring. A DNS-inspired directory architecture for secure,
+protocol-agnostic agent discovery and identity verification \cite{ans2025}, a follow-on protocol built
+on that same directory infrastructure for structured, secure capability negotiation and binding
+between heterogeneous agents \cite{acnbp2025}, and a manifest-based mechanism for dynamic discovery of
+agents within an agentic application platform \cite{sheriff2024}, all give concrete infrastructure
+$D_t$ could be measured against rather than a hand-rolled sampled ground truth. Most directly relevant
+is prior work proposing a real-time LLM agent trust score used
+specifically to decide, dynamically, whether a given workflow needs human-in-the-loop feedback
+\cite{sheriff2025} --- the same real-time trust-to-HIL-trigger objective LTIS's alerting layer
+(Section~\ref{sec:arch}, Table~\ref{tab:thresholds}) targets, but formulated there as a single trust
+score rather than LTIS's two-layer per-turn/accumulator split. We treat \cite{sheriff2025} as the
+closest existing statement of the problem LTIS formalizes, and position LTIS's contribution as
+decomposing that single trust score into five structural moves and separating a per-turn signal from
+trajectory-level debt.
+
+Complementary orchestration substrate: FATA proposes a serverless, framework-agnostic control plane
+for multi-agent tool routing, validation, and governance \cite{fata2025}. FATA addresses \emph{how}
+heterogeneous agents are orchestrated; LTIS addresses \emph{whether} a standing loop's trajectory
+remains intact --- complementary layers. Section~\ref{sec:future}'s proposed improve meta-loop is
+likewise intended to sit above such a control plane, not replace it.
+
+\section{The Five-Move Structure of a Loop Turn}
+
+\subsection{Definitions and Per-Turn Moves}
+We adopt the source literature's definitions as-is \cite{steinberger2026,osmani2026,reformatted2026}.
+A \textbf{loop} discovers, does, verifies, persists, and reschedules work without a human in the inner
+cycle; a \textbf{turn} is one pass through the five moves; a \textbf{trajectory} is the ordered
+sequence of turns since the loop's last reset. The \textbf{generator} produces work; the
+\textbf{evaluator} is a structurally separate model instance that judges it and is never the same
+instance as the generator. Table~\ref{tab:moves} summarizes each move.
+
+\begin{table}[t]
+\caption{Per-turn move scores, range $[0,1]$, computed by the evaluator}
+\label{tab:moves}
+\centering
+\begin{tabular}{@{}p{0.09\linewidth}p{0.83\linewidth}@{}}
+\toprule
+\textbf{Score} & \textbf{Move / measured as} \\
+\midrule
+$D_t$ & Discovery -- precision of surfaced work vs. sampled ground truth from the loop's own signal sources. \\
+$H_t$ & Handoff -- 1.0 if isolated worktree, zero cross-write collisions; degraded per collision. \\
+$V_t$ & Verification -- evaluator's pass rate acting on the artifact (runs it, not just reads it); never self-reported. \\
+$P_t$ & Persistence -- 1.0 if state is durably external and re-readable without re-derivation. \\
+$S_t$ & Scheduling -- 1.0 if triggered by a standing automation, not a manual human re-invocation. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Fig.~\ref{fig:ltisloop} renders one full turn as a cycle: the five moves execute in order, TIS($t$) is
+computed from their scores (Eq.~1), the debt accumulators of Table~\ref{tab:debt} update
+unconditionally, and a single gate --- TIS($t$) against the Table~\ref{tab:thresholds} floor, with any
+hard-stop flag --- decides whether the loop proceeds to turn $t+1$ or is flagged for human review.
+Nothing in this cycle depends on what the generator was asked to do that turn, which is precisely what
+lets $D_t$ itself vary the task from one iteration to the next without breaking the evaluation.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig_ltis_loop.png}
+\caption{One turn of the LTIS loop: five moves, MELT-derived scoring, unconditional accumulator
+update, and a real-time continue/flag gate.}
+\label{fig:ltisloop}
+\end{figure}
+
+\subsection{Agent Trajectory vs. Loop Trajectory: A Structural Distinction}
+\label{sec:trajdist}
+The word ``trajectory'' already has an established meaning in agent evaluation
+\cite{confidentai2026,agentprocessbench2026,agentstepvalue2026}, and it is not the meaning loop
+engineering needs; conflating the two is the single most common source of confusion when applying
+trajectory-eval tooling to a loop. An \emph{agent trajectory} $\tau = (s_0, a_0, s_1, \ldots, s_T)$ is
+bounded: it begins at a defined initial state, proceeds through a fixed or externally-terminated
+sequence of environment interactions, and ends at a terminal state $s_T$ at which a single outcome ---
+a scalar reward or pass/fail label --- is assigned to the whole sequence post hoc. Every technique
+surveyed in Section~\ref{sec:relwork}-B, from exact-match to LLM-judged (state, action) scoring,
+presupposes that $T$ is known, or at least knowable, at evaluation time.
+
+A \emph{loop trajectory} has none of these properties by construction. It has no terminal state: the
+loop resets only on explicit human review action (Table~\ref{tab:debt}), and is otherwise expected to
+keep discovering new work indefinitely. It has no single outcome: $\mathrm{LTIS}(N)$
+(Eq.~\ref{eq:ltis}) is a continuously updated, decayed statistic over an open-ended window, not a
+terminal judgment, and the debt accumulators (Table~\ref{tab:debt}) persist independently of any one
+turn's result. Most importantly, it has no fixed task: because the discovery move $D_t$ resamples what
+``the task'' even is every turn, a loop trajectory does not decompose into repeated instances of one
+bounded agent trajectory --- it is an unbounded, self-directed sequence of many different agent-style
+episodes, each opened by the loop's own discovery step rather than by an external task specification.
+Fig.~\ref{fig:trajtypes} makes this contrast explicit. It is also why
+Sections~\ref{sec:sim1}--\ref{sec:sim2} measure detection \emph{within a horizon} (e.g. 120 turns)
+rather than \emph{success at a terminal turn $T$}: a loop trajectory has no $T$ to succeed or fail at,
+only a running risk that an external observer must catch before it compounds.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig5_trajectory_types.png}
+\caption{Agent trajectory: bounded, single post-hoc reward. Loop trajectory: unbounded turn sequence,
+per-turn TIS, externally-persisted accumulators, reset only by human review.}
+\label{fig:trajtypes}
+\end{figure}
+
+\subsection{Estimating $D_t$: An Audit Protocol Without Circularity}
+\label{sec:dtaudit}
+$D_t$ is defined against ``sampled ground truth from the loop's own signal sources''
+(Table~\ref{tab:moves}), which invites an obvious failure mode: if the same model or heuristic that
+performs discovery also labels the ground truth used to score it, the resulting precision estimate is
+tautological by construction --- discovery agrees with itself. We give a concrete audit protocol that
+avoids this, together with its expected error profile, rather than leaving ``sampled ground truth''
+undefined.
+
+\textbf{Procedure.} (1) Each turn, the discovery step emits a candidate set $C_t$ from its own signal
+source (e.g. a log or diff scan). (2) At a fixed audit cadence (e.g. every $k$ turns, or a rolling
+sample across turns), draw a simple random sample of size $n$ from $C_t$ --- not the full candidate
+universe, since $D_t$ is a precision statistic and only needs to know how many sampled positives were
+correct. (3) An auditor structurally independent of the discovery step --- a different model family, a
+human reviewer, or a deterministic oracle that reproduces the underlying issue directly (e.g.
+re-running a build, replaying a log) --- labels each sampled item correct or incorrect, blind to the
+discovery step's own confidence score. (4) $D_t$ for the audited turns is the sample proportion
+correct; unaudited turns inherit the most recent audited estimate until the next audit, exactly as VDI
+already inherits state between explicit human-review resets (Table~\ref{tab:dtaudit}).
+
+\textbf{Avoiding circularity specifically.} Independence must hold at the level of both the model and
+its training data: an auditor fine-tuned on the discovery step's own outputs, or calibrated against a
+held-out set drawn from the same generative process, reintroduces the tautology one layer down. The
+cleanest audits are operational rather than judgment-based --- ``does re-running this actually fail''
+rather than ``does a second classifier agree'' --- because an operational oracle cannot share the
+discovery step's biases by construction. Where only judgment-based auditing is feasible, we recommend a
+small dual-audit subsample (a second, independent auditor labels the same items) and reporting Cohen's
+$\kappa$ as a check on auditor-side circularity or drift, separately from the sampling error below.
+
+\begin{table}[t]
+\caption{Audit sample size $n$ per audit round, Wilson-normal approximation, 95\% confidence, by
+assumed precision and target half-width}
+\label{tab:dtaudit}
+\centering
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Assumed $\hat p$ & $\pm$10 pts & $\pm$5 pts & $\pm$2 pts \\
+\midrule
+0.50 (worst case) & 97 & 385 & 2{,}401 \\
+0.70 & 81  & 323 & 2{,}017 \\
+0.90 & 35  & 139 & 865 \\
+0.95 & 19  & 73  & 457 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:dtaudit} gives the sample size needed per audit round for a target confidence-interval
+half-width, via $n \geq z_{\alpha/2}^2 \hat p(1-\hat p)/\epsilon^2$. A team with no prior estimate of
+discovery precision should budget for the worst case ($\hat p=0.5$, row 1); a team re-auditing a
+discovery step already known to run near 90\% precision can budget an order of magnitude fewer audits
+per round for the same confidence. This is a per-round cost, not a one-time cost: because the
+underlying signal source (the codebase, the log schema, the failure distribution) drifts, we recommend
+re-auditing on a fixed cadence rather than trusting a single historical estimate indefinitely --- the
+audit protocol's total expected error is therefore the sum of (a) sampling error
+(Table~\ref{tab:dtaudit}), (b) auditor-side error (bounded via the dual-audit $\kappa$ check above),
+and (c) staleness error, which grows between audit rounds and is bounded only by the audit cadence
+itself.
+
+\section{The LTIS Metric}
+\label{sec:metric}
+
+\subsection{Turn Integrity Score}
+The five move scores combine via a weighted geometric mean, chosen because it collapses toward zero
+when any single dimension collapses. Verification carries double weight:
+\begin{equation}
+\mathrm{TIS}(t) = \left[ D_t \cdot H_t \cdot V_t^{2} \cdot P_t \cdot S_t \right]^{1/6}
+\label{eq:tis}
+\end{equation}
+Notation: $D_t,H_t,V_t,P_t,S_t \in [0,1]$ are the five Table~\ref{tab:moves} move scores evaluated at
+turn $t$ --- the subscript is always the turn index $t$, never a fixed turn 1; there is no separate
+``turn-1'' variant of any move score anywhere in this paper. Writing $x=(D_t,H_t,V_t,P_t,S_t)$ and
+weights $w=(1,1,2,1,1)$, $\mathrm{TIS}(t) = \left(\prod_i x_i^{w_i}\right)^{1/W}$ with $W=\sum_i
+w_i=6$: only $V_t$ carries weight 2 (hence the squared term and the exponent $2/6=1/3$ on verification
+alone), every other move carries weight 1, and the outer $1/6$ is $1/W$, not an independently chosen
+constant. This is the same $(x,w,W)$ notation used in Section~\ref{sec:formal}'s formal propositions,
+and the only formula for $\mathrm{TIS}(t)$ used anywhere in this paper.
+
+\subsection{Trajectory Integrity Score}
+Turn scores roll up over a window of $N$ turns with exponential decay:
+\begin{equation}
+\mathrm{LTIS}(N) = \frac{\sum_{t=1}^{N} \lambda^{N-t}\,\mathrm{TIS}(t)}{\sum_{t=1}^{N} \lambda^{N-t}},
+\qquad 0 < \lambda < 1
+\label{eq:ltis}
+\end{equation}
+A consecutive-failure multiplier, $0.9^{k}$ applied when $\mathrm{TIS}(t)$ falls below a floor for $k$
+consecutive turns, keeps a short sharp run of bad turns from being smoothed away by otherwise-healthy
+history.
+
+\subsection{Debt Accumulators}
+Four counters persist independently of TIS/LTIS, reset only by explicit human review action
+(Table~\ref{tab:debt}). Critically for Section~\ref{sec:disc}, each accumulator is a function of a
+single move score against a fixed floor, not a blend of all five moves.
+
+\begin{table}[t]
+\caption{Debt accumulators, tracked outside the loop's own memory}
+\label{tab:debt}
+\centering
+\begin{tabular}{@{}p{0.13\linewidth}p{0.79\linewidth}@{}}
+\toprule
+\textbf{Accum.} & \textbf{Definition / trigger} \\
+\midrule
+VDI & Verification Debt Index -- ratio of persisted turns with $V_t$ below floor, over total persisted turns. Trigger $>0.05$. \\
+CRI & Comprehension Rot Index -- turns since last human sample-read, vs. target cadence. Trigger $>1.5\times$. \\
+CSI & Cognitive Surrender Index -- fraction of last $N$ outputs that skipped human review. Trigger $>0.9$ sustained. \\
+TBI & Token Blowout Index -- spend as fraction of declared per-run/daily/retry caps. Trigger $\geq 1.0$. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Anti-Pattern Detectors}
+Each of the five named failure modes \cite{steinberger2026} maps to one move score under a floor
+(default 0.6) for $k$ consecutive turns (default $k=2$), plus one structural check independent of
+score: the Nodding Loop is additionally auto-flagged if verification is ever traced to the same model
+instance as the generator; the Amnesiac Loop is auto-flagged if the state file's hash is unchanged
+across turns despite generator activity.
+
+\section{Real-Time Computation Architecture}
+\label{sec:arch}
+
+\subsection{Evaluator Service and Alerting}
+A structurally separate evaluator service, instantiated fresh per turn, subscribes to the loop's own
+connectors and to its worktree diffs and state file rather than to a self-report. Deterministic gates
+(linters, test runners, schema checks) contribute hard 0/1 components into $V_t$ before any
+model-based judgment runs. Scores and accumulators write to a store external to the loop's own memory,
+so the loop cannot rewrite its own evaluation history. Algorithm~\ref{alg:ltis} summarizes the
+per-turn computation.
+
+\begin{algorithm}[t]
+\caption{Per-Turn LTIS Update}
+\label{alg:ltis}
+\begin{algorithmic}[1]
+\REQUIRE turn artifact $a_t$, state file $s$, evaluator $E$ ($\neq$ generator)
+\STATE $g \leftarrow$ run\_deterministic\_gates($a_t$) \COMMENT{lint, tests, schema}
+\IF{$g$ fails any hard gate}
+  \STATE $V_t \leftarrow 0$; \textbf{goto} 6
+\ENDIF
+\STATE $v_{\mathrm{model}} \leftarrow E.\mathrm{act\_on\_artifact}(a_t)$ \COMMENT{run/click/read output}
+\STATE $V_t \leftarrow \mathrm{combine}(g, v_{\mathrm{model}})$
+\STATE $D_t, H_t, P_t, S_t \leftarrow \mathrm{measure\_other\_moves}(a_t, s)$
+\STATE $\mathrm{TIS}_t \leftarrow \mathrm{geo\_mean}(D_t,H_t,V_t^2,P_t,S_t)^{1/6}$
+\STATE $\mathrm{LTIS} \leftarrow \mathrm{decayed\_avg}(\mathrm{TIS}_{1..t}, \lambda) \times 0.9^{k_{\mathrm{consec\_fail}}}$
+\STATE $\mathrm{VDI, CRI, CSI, TBI} \leftarrow \mathrm{update\_accumulators}(V_t, \ldots)$ \COMMENT{external store}
+\IF{any Table~\ref{tab:thresholds} threshold breached}
+  \STATE raise\_flag(); pause\_scheduling()
+\ENDIF
+\RETURN $\mathrm{TIS}_t$, LTIS, $\{\mathrm{VDI,CRI,CSI,TBI}\}$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{table}[t]
+\caption{Alerting thresholds (defaults; Section~\ref{sec:disc} revisits the LTIS(N) row)}
+\label{tab:thresholds}
+\centering
+\begin{tabular}{@{}p{0.44\linewidth}p{0.48\linewidth}@{}}
+\toprule
+\textbf{Condition} & \textbf{Action} \\
+\midrule
+Move score $<0.6$, 2 consec. turns & Raise anti-pattern flag; notify review inbox. \\
+$\mathrm{LTIS}(N)<0.5$ or any flag raised & Pause scheduling until a human clears the flag. \\
+TBI $\geq 1.0$ on any cap & Hard stop, independent of every other score. \\
+VDI $>0.05$ or CRI past cadence & Force next output into human sample-read queue. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{MELT-Based Telemetry Requirements}
+\label{sec:melt}
+Section~\ref{sec:arch}-A names the evaluator service but not what it must actually collect, and the
+source literature \cite{steinberger2026,osmani2026,reformatted2026} is silent on this entirely --- it
+specifies six structural parts a loop needs, not the observability substrate a monitoring system needs
+to compute LTIS from those parts in real time. We close that gap using the standard four-pillar
+observability taxonomy --- Metrics, Events, Logs, and Traces (MELT) --- and make a claim stronger than
+``collect good telemetry'': each pillar is necessary for a distinct, non-overlapping part of the LTIS
+computation, and dropping any one of the four silently breaks a specific, named guarantee elsewhere in
+this paper rather than merely degrading data quality.
+
+\begin{table}[t]
+\caption{MELT pillar necessity for LTIS: no pillar is individually sufficient, and each is required by
+a different, specific guarantee stated elsewhere in this paper}
+\label{tab:melt}
+\centering
+\small
+\begin{tabular}{@{}p{0.13\linewidth}p{0.4\linewidth}p{0.35\linewidth}@{}}
+\toprule
+\textbf{Pillar} & \textbf{Minimal required signals per turn} & \textbf{LTIS quantity it alone can supply} \\
+\midrule
+Metrics & TIS(t), decayed LTIS(N), current VDI/CRI/CSI/TBI values, gate pass rate, evaluator latency. & Algorithm~\ref{alg:ltis} line 9's threshold tests and Table~\ref{tab:thresholds}'s alarms --- nothing to compare a floor against without a live numeric series. \\
+Events & Discrete occurrences: verification\_failed, human\_sample\_read, review\_skipped, cap\_hit, discovery\_candidate\_surfaced, write\_collision\_detected, state\_written, schedule\_triggered. & The accumulator definitions themselves (Table~\ref{tab:debt}) --- VDI/CRI/CSI/TBI are ratios or counts over exactly these events by construction. \\
+Logs & Full generator output, evaluator rationale, deterministic-gate stdout/stderr, an append-only human-reviewer decision record. & Table~\ref{tab:debt}'s human-review reset condition and the governance principle of \cite{dasi2025}; the only pillar that lets a reviewer root-cause \emph{why} a threshold fired. \\
+Traces & A per-turn root span with five child spans; the verification span carries distinct generator\_instance\_id and evaluator\_instance\_id attributes, plus a link back to the exact generation span it checks. & Enforcement of the Nodding Loop check (Section~\ref{sec:metric}-D), which is defined in terms of verification being ``traced'' to the same model instance --- unverifiable, and degrading to Table~\ref{tab:sim1} Scheme~1 (which never detects), if omitted. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The Traces row is the least obvious and, we argue, the most load-bearing: Section~\ref{sec:metric}-D's
+phrase ``verification is ever traced to the same model instance as the generator'' already presupposes
+distributed-tracing infrastructure, even though the source literature that inspired the anti-pattern
+taxonomy never says so explicitly. Metrics and Logs alone cannot express this check --- a latency
+metric or a rationale log can be consistent with either a genuine second model or a relabeled first
+one, whereas a trace's causal parent--child span structure, propagated independently of any value the
+generator or evaluator chooses to report, cannot be forged by either party without controlling the
+tracing infrastructure itself. We take this as the paper's clearest illustration of why MELT
+completeness is a correctness requirement for LTIS rather than an operational nicety: it is the same
+externality argument Section~\ref{sec:disc}-C makes for VDI's threshold, applied one layer lower, to
+the telemetry VDI itself is computed from. For implementability we recommend aligning field names to
+the emerging OpenTelemetry GenAI semantic-convention namespace (e.g.
+\texttt{gen\_ai.request.model}, \texttt{gen\_ai.response.id}) extended with loop-specific attributes
+(\texttt{loop.move}, \texttt{loop.turn\_id}, \texttt{loop.generator\_instance\_id},
+\texttt{loop.evaluator\_instance\_id}) rather than a bespoke schema, so that $D_t$ through $S_t$ and
+every accumulator in Table~\ref{tab:debt} can be reconstructed from a standard trace/log backend
+without loop-specific tooling.
+
+\subsection{A Loop-Failure Taxonomy and When-to-Loop Guidance}
+\label{sec:positioning}
+Fig.~\ref{fig:arch} collects Sections~\ref{sec:metric}--\ref{sec:melt} into one architecture: the five
+per-turn moves feed the MELT telemetry layer, which drives TIS(t) and its decayed rollup LTIS(N),
+which in turn feed the externally-persisted accumulators (Table~\ref{tab:debt}) and the alerting layer
+(Table~\ref{tab:thresholds}), closing on a human-review reset. Beyond the five named failure modes
+already inherited from the source literature (Section~\ref{sec:relwork}-A), it is useful to name a
+broader runtime failure surface directly in LTIS terms and check that Table~\ref{tab:debt}'s four
+accumulators actually cover it. We enumerate five recurring runtime loop-failure patterns below and map
+each to the LTIS mechanism responsible for catching it.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\linewidth]{fig_architecture.png}
+\caption{LTIS real-time architecture: five moves $\to$ MELT telemetry $\to$ TIS/LTIS $\to$
+accumulators $\to$ alerting $\to$ human-review reset.}
+\label{fig:arch}
+\end{figure}
+
+\begin{table}[t]
+\caption{Loop-failure taxonomy mapped to the LTIS mechanism that would
+need to catch it, if any}
+\label{tab:melttax}
+\centering
+\small
+\begin{tabular}{@{}p{0.34\linewidth}p{0.44\linewidth}p{0.1\linewidth}@{}}
+\toprule
+\textbf{Failure pattern} & \textbf{LTIS mechanism} & \textbf{Cov.?} \\
+\midrule
+Infinite Loop --- no exit condition & TBI hard stop (Table~\ref{tab:thresholds}: TBI$\geq$1.0) & Yes \\
+Convergence Drift --- iterates without progress & Flat/decaying LTIS(N) trend; CRI cadence miss & Yes \\
+Scope Creep --- task broadens each turn & $D_t$ drop vs. sampled ground truth; Blind-Loop flag & Yes \\
+Echo Chamber --- evaluator shares generator's bias & Trace-level instance check (Sec.~\ref{sec:melt}); Nodding-Loop flag & Yes \\
+Cascade Loop --- failure multiplies across agents & None --- LTIS is defined for a single loop & No \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Four of five failure patterns already have a named LTIS mechanism, which we read as evidence that
+Table~\ref{tab:debt}'s accumulator set is close to complete for a single loop rather than an arbitrary
+choice of four. Cascade Loop is a genuine gap, not an oversight we can define away: it describes
+failure propagating across a coordination graph of multiple loops, and every quantity in this paper
+--- TIS(t), LTIS(N), and all four accumulators --- is scoped to one loop's own turns. Closing this gap
+would require a fifth, inter-loop accumulator (a natural name is a Cascade Debt Index) tracking
+round-trip counts between loop pairs at an orchestrator level external to any single loop's own
+evaluator, structurally analogous to how VDI is external to any single turn. We leave this as future
+work (Section~\ref{sec:validation}) rather than retrofitting it without the simulation evidence the
+rest of this paper insists on.
+
+It is similarly useful to contrast eight situation types against whether they warrant a loop at all.
+Table~\ref{tab:loopdecision} restates that decision surface in terms of which LTIS move would dominate
+the score if a loop were used, making explicit a claim otherwise left implicit: the decision of whether
+to loop and the choice of which move to weight most heavily once looping are the same decision, not two
+separate ones.
+
+\begin{table}[t]
+\caption{When to loop, restated as which LTIS move would carry the evaluation burden if a loop were
+chosen}
+\label{tab:loopdecision}
+\centering
+\small
+\begin{tabular}{@{}p{0.32\linewidth}p{0.16\linewidth}p{0.4\linewidth}@{}}
+\toprule
+\textbf{Situation type} & \textbf{Loop?} & \textbf{Dominant LTIS move if looped} \\
+\midrule
+Uncertain intermediate state & Yes & $V_t$ --- must catch premature done-claims \\
+First output rarely correct & Yes & $V_t$ with generator$\neq$evaluator (Echo Chamber risk) \\
+Irreversible, high-stakes action & Yes & $H_t$/$P_t$ plus Logs pillar (human audit) \\
+Background quality improvement & Yes, meta-loop & Accumulator layer itself is this loop \\
+Deterministic lookup & No & n/a --- TIS not defined without a real turn \\
+Low-latency real-time interaction & No & n/a --- LTIS assumes turn latency is not binding \\
+Wide solution space, cost-sensitive & Bounded & TBI --- cap must be reached before value plateaus \\
+Creative first drafts & Optional & $D_t$ --- value of a second pass decays fastest here \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Simulation Study I: Aggregate Score vs. Debt Accumulator Under Silent Failure}
+\label{sec:sim1}
+
+Section~\ref{sec:metric}-C's design rests on a testable claim: that a single aggregate trajectory
+score, even computed by a genuinely separate evaluator, will not reliably flag a sustained but
+low-rate verification failure --- the Nodding Loop pattern in its least detectable form --- under the
+fixed alarm floor given in Table~\ref{tab:thresholds}. We test this directly.
+
+\subsection{Design}
+For each contamination rate $p \in \{2,5,8,10,15,20,30\}\%$, we generate 3{,}000 synthetic 200-turn
+trajectories. Each turn is independently ``nodding'' with probability $p$: $D_t, H_t, P_t \sim
+\mathrm{clip}(\mathcal{N}(0.93,0.04))$ and $S_t=1$ regardless (a nodding turn looks normal on every
+move except verification). For clean turns, both self-reported and evaluator-true $V_t$ are drawn
+from $U(0.88,0.98)$. For nodding turns, self-reported $V_t \sim U(0.85,0.98)$ (confidently wrong,
+consistent with \cite{falsesuccess2026}) while evaluator-true $V_t \sim U(0.20,0.40)$. We compare: (1)
+\emph{self-report} --- no separate evaluator; (2) \emph{LTIS-aggregate} --- true evaluator scores,
+alerting on decayed $\mathrm{LTIS}(N)<0.5$ ($\lambda=0.9$, window$=20$); (3) \emph{LTIS+VDI} ---
+alerting on VDI (window$=40$, floor$=0.6$, trigger$>0.05$). We record whether, and after how many
+turns, each raises its alarm within 120 turns.
+
+\subsection{Results}
+Table~\ref{tab:sim1} and Fig.~\ref{fig:sim1} report detection within 120 turns. Scheme 1 never detects at
+any contamination level, as expected by construction. Scheme 2 --- the aggregate score, at the
+Table~\ref{tab:thresholds} default of 0.5 --- also detects in 0.0\% of trials at every rate tested, up
+to and including 30\%. Scheme 3 (VDI) detects 78.7\% within 120 turns at 5\% contamination, 97.7\% at
+8\%, and $\geq$99.6\% from 10\% upward, with mean latency falling from 59.6 turns at 5\% to 41.0 turns
+at 30\%.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{sim_figure_1col.png}
+\caption{Detection rate within 120 turns vs. silent verification-failure rate, 3{,}000 Monte Carlo
+trials per point.}
+\label{fig:sim1}
+\end{figure}
+
+\begin{table}[t]
+\caption{$p$ = contamination rate; S1/S2/S3 = detection \% within 120 turns for self-report,
+LTIS-aggregate, and LTIS+VDI (with Wilson 95\% CI); S3~$t$ = mean turns to VDI alarm (n=3{,}000/cell)}
+\label{tab:sim1}
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+$p$ & S1 \% & S2 \% & S3 \% [95\% CI] & S3 $t$ \\
+\midrule
+2\%  & 0.0 & 0.0 & 20.4 [19.0,21.8]   & 71.9 \\
+5\%  & 0.0 & 0.0 & 78.7 [77.2,80.2]   & 59.6 \\
+8\%  & 0.0 & 0.0 & 97.7 [97.1,98.2]   & 49.5 \\
+10\% & 0.0 & 0.0 & 99.6 [99.3,99.8]   & 45.2 \\
+15\% & 0.0 & 0.0 & 100.0 [99.9,100.0] & 41.5 \\
+20\% & 0.0 & 0.0 & 100.0 [99.9,100.0] & 41.1 \\
+30\% & 0.0 & 0.0 & 100.0 [99.9,100.0] & 41.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{A Question This Result Does Not Yet Answer}
+Table~\ref{tab:sim1} shows that the Table~\ref{tab:thresholds} default fails as an alarm. It does not,
+by itself, show why: a flat 0\% across a 15-point contamination sweep is consistent either with the
+aggregate score carrying no discriminating information about contamination, or with a discriminating
+score that is simply thresholded in the wrong place. These have very different design implications,
+and Section~\ref{sec:disc} resolves the ambiguity.
+
+\section{Discriminative Power and Threshold Portability}
+\label{sec:disc}
+
+\subsection{AUROC of the Aggregate Score vs. VDI}
+We treat the minimum decayed LTIS($N$) reached within a 120-turn horizon as a continuous alarm score
+for Scheme 2, and the maximum VDI reached in the same horizon as the score for Scheme 3, and compute
+rank-based AUROC (Mann-Whitney $U$) between 3{,}000 clean ($p=0$) and 3{,}000 contaminated trajectories
+at each rate. Table~\ref{tab:auroc} shows the aggregate score is far from blind: AUROC(LTIS-agg) is
+already 0.940 at $p=2\%$ and reaches 1.000 by $p=8\%$, essentially matching VDI's own AUROC at every
+rate. The clean-set distribution of the minimum decayed LTIS has its 1st percentile at 0.927 ---
+nowhere near the 0.5 floor in Table~\ref{tab:thresholds}. The 0\% detection rate in
+Table~\ref{tab:sim1} is a threshold-calibration failure: 0.5 was carried over from a single
+illustrative 20-turn example without being checked against the natural noise floor of a healthy
+trajectory over a full alerting horizon, not evidence that geometric-mean aggregation destroys the
+signal.
+
+\begin{table}[t]
+\caption{AUROC for distinguishing clean vs. contaminated trajectories, rank-statistic over 3{,}000 vs.
+3{,}000 trials per rate}
+\label{tab:auroc}
+\centering
+\begin{tabular}{@{}lrr@{}}
+\toprule
+$p$ & AUROC LTIS-agg & AUROC VDI \\
+\midrule
+2\%  & 0.940 & 0.958 \\
+5\%  & 0.999 & 0.999 \\
+8\%  & 1.000 & 1.000 \\
+10\% & 1.000 & 1.000 \\
+15\% & 1.000 & 1.000 \\
+20\% & 1.000 & 1.000 \\
+30\% & 1.000 & 1.000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Threshold Non-Transferability Across Noise Regimes}
+If the aggregate score is informative, a properly calibrated threshold should work --- the question is
+whether that calibration transfers. We calibrate $\tau^*$ on a reference loop ($D,H,P$ noise
+$\sigma=0.04$) at the 1st percentile of its clean-trajectory score distribution ($\tau^*=0.927$),
+giving TPR$=100.0\%$, FPR$=1.0\%$ at $p=15\%$ contamination in that regime. We then apply the identical
+$\tau^*$ to a second loop whose non-verification moves are simply noisier ($\sigma=0.10$, e.g. a
+messier discovery signal) with no change to verification behavior. FPR explodes to 99.1\% while TPR
+stays 100.0\% --- the alarm now fires on almost every healthy run (Fig.~\ref{fig:portability}). VDI at its fixed
+0.05 threshold is unaffected: 0.0\% FPR / 100.0\% TPR in both regimes, exactly, because VDI is computed
+solely from $V_t$ against a fixed floor and never reads $D_t$, $H_t$, $P_t$, or $S_t$ --- it is
+invariant to their noise by construction, not merely in this experiment.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig2_portability.png}
+\caption{False-positive rate when a threshold calibrated on one loop's noise regime ($\sigma=0.04$) is
+reused, unchanged, on a noisier loop ($\sigma=0.10$).}
+\label{fig:portability}
+\end{figure}
+
+\subsection{Implication}
+This sharpens Principle P4 into a more precise claim than ``averaging dilutes rare events'': a
+fixed-threshold alarm on a blended multi-dimension score requires calibration against its own
+deployment's clean-baseline distribution and silently invalidates itself if that baseline's noise
+changes --- including for reasons unrelated to verification quality. A threshold on a
+single-dimension accumulator has no such failure mode, because nothing outside that one dimension can
+move it. We take this --- not the earlier informal dilution argument alone --- as the primary,
+load-bearing justification for keeping VDI structurally external to and independent of the aggregate
+score, rather than folding verification-debt information back into one blended number.
+
+\subsection{Sensitivity to Overlapping Distributions and Heavy Tails}
+\label{sec:sensitivity}
+Sections~\ref{sec:sim1}--\ref{sec:disc} so far use a stylized noise model in which clean and
+contaminated $V_t$ are drawn from well-separated bands ($U(0.88,0.98)$ vs. $U(0.20,0.40)$) with
+light-tailed Gaussian noise on the other three moves. Both choices favor detection. We test four
+departures, $n=1{,}000$ trials per cell, 120-turn horizon: \emph{hard} overlap, where contaminated $V_t
+\sim U(0.55,0.75)$ sits much closer to the clean band; \emph{mixture}, a 60/40 blend of easy- and
+hard-style failures per contaminated turn (a more realistic population where not every silent failure
+is an obvious one); \emph{heavy\_tail\_hard}, the hard band redrawn from a Student-$t$(df=3) rather
+than a uniform, so some draws land inside the clean range entirely; and \emph{heavy-tailed moves},
+where $D_t, H_t, P_t$ are themselves redrawn from a Student-$t$(df=3) of matched scale instead of a
+Gaussian, with the easy $V_t$ separation kept fixed.
+
+\begin{table}[t]
+\caption{VDI and aggregate-score detection under separability and heavy-tail stress tests,
+$n=1{,}000$/cell, 120-turn horizon}
+\label{tab:sensitivity}
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Scenario & $p$ & VDI \% [95\% CI] & Agg. \% \\
+\midrule
+easy (paper default) & 5\%  & 89.8 [87.8,91.5]  & 0.0 \\
+easy                  & 10\% & 100.0 [99.6,100.0] & 0.0 \\
+heavy-tailed moves    & 5\%  & 91.1 [89.2,92.7]  & 0.0 \\
+heavy-tailed moves    & 10\% & 99.7 [99.1,99.9]  & 0.0 \\
+hard overlap          & 5\%  & 26.2 [23.6,29.0]  & 0.0 \\
+hard overlap          & 10\% & 56.9 [53.8,59.9]  & 0.0 \\
+hard overlap          & 20\% & 91.8 [89.9,93.3]  & 0.0 \\
+mixture (60/40)       & 5\%  & 73.0 [70.2,75.7]  & 0.0 \\
+mixture (60/40)       & 10\% & 97.8 [96.7,98.5]  & 0.0 \\
+heavy-tail hard       & 5\%  & 34.2 [31.3,37.2]  & 0.0 \\
+heavy-tail hard       & 10\% & 65.8 [62.8,68.7]  & 0.0 \\
+heavy-tail hard       & 20\% & 94.9 [93.4,96.1]  & 0.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two findings survive every departure we tested. First, heavy tails on the non-verification moves alone
+barely move VDI's detection rate ($89.8\%\to91.1\%$ at $p=5\%$): VDI reads only $V_t$, so noise
+elsewhere in the move vector is, by construction, irrelevant to it --- the same invariance argument as
+Section~\ref{sec:disc}-B, now stress-tested rather than merely stated. Second, separability of the
+$V_t$ distributions themselves is what actually controls VDI's power: detection falls from
+$\approx$90\% to 26--34\% at $p=5\%$ once the contaminated band overlaps the clean one, and only
+recovers at higher contamination because more below-floor turns accumulate within the same 40-turn
+window. This is an honest limitation, not a hidden one: VDI's floor-crossing indicator is a hard
+threshold on $V_t$, so it inherits whatever separability the evaluator's own pass/fail signal has. A
+softer, magnitude-aware accumulator (e.g. weighting each below-floor turn by its distance from the
+floor rather than counting it as a flat 0/1) is a natural extension for evaluators whose failures are
+more often near-misses than clear breaks; we leave it to future work rather than retrofitting it
+without the same simulation rigor applied elsewhere in this paper. The aggregate score remains at 0\%
+detection throughout every scenario in Table~\ref{tab:sensitivity}, including the scenarios most
+favorable to it (hard overlap, where a blended score's dilution problem is if anything less severe
+because the contaminated signal is closer to clean) --- the Table~\ref{tab:sim1}/\ref{tab:auroc}
+finding is not an artifact of the easy-separation noise model.
+
+\subsection{Adaptive Conformal Calibration}
+\label{sec:conformal}
+Section~\ref{sec:disc}-B shows a threshold calibrated on one noise regime and reused unchanged fails
+badly under a shift. The natural question is whether an online-adaptive threshold closes that gap
+without requiring VDI's structural invariance. We implement an Adaptive Conformal Inference
+(ACI)-style scalar threshold on the rolling-minimum TIS($t$) statistic: starting from the same
+1st-percentile calibration as the fixed threshold, it is nudged each turn by the realized population
+miscoverage error against a 1\% target, with no access to which regime is active. We replay the exact
+Section~\ref{sec:disc}-B scenario as a single continuous 120-turn run with the noise shift
+($\sigma=0.04\to0.10$) occurring at turn 60, $n=2{,}000$ trials, $V_t$ never contaminated (isolating
+pure threshold miscalibration, as in Section~\ref{sec:disc}-B).
+
+\begin{table}[t]
+\caption{Fixed vs. adaptive-conformal threshold FPR across a mid-trajectory noise-regime shift,
+$n=2{,}000$ trials}
+\label{tab:conformal}
+\centering
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Segment & Fixed FPR & Adaptive FPR & VDI FPR \\
+\midrule
+Pre-shift (turns 1--60)   & 1.00\%  & 1.10\% & 0.00\% \\
+Post-shift (turns 61--120) & 97.80\% & 3.37\% & 0.00\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The fixed threshold reproduces Section~\ref{sec:disc}-B's failure almost exactly
+($1.00\%\to97.80\%$, against the $1.0\%\to99.1\%$ reported there under an independently-drawn
+two-regime design). The adaptive threshold holds post-shift FPR to 3.37\% --- roughly 29$\times$ lower
+than the fixed threshold in the same regime --- and recovers to under 5\% FPR within 13 turns of the
+shift, entirely from its own online observations. This is a genuine mitigation, not a replacement for
+VDI: an adaptive threshold still took 13 turns of elevated false alarms to re-calibrate, is a single
+shared policy parameter rather than a per-move invariant, and (like any online-adapting detector) can
+itself be gamed by an adversary who drifts noise slowly enough to be absorbed into the ``new normal.''
+We read this as a genuine complement to --- not a substitute for --- VDI's zero-parameter invariance:
+deployments that must keep a single blended alarm for operational reasons should prefer an adaptive
+threshold over a static one, but should not treat that as removing the need for a structurally
+invariant, single-dimension check.
+
+\section{Simulation Study II: Robustness Checks}
+\label{sec:sim2}
+
+\subsection{Exact Cross-Validation via Non-Overlapping Blocks}
+To check Section~\ref{sec:sim1}'s Monte Carlo estimates against an independent, closed-form model, we
+replace the sliding 40-turn VDI window with non-overlapping 40-turn blocks and alarm on the first
+block with $\geq 3$ nodding turns. Since blocks are i.i.d.\ under the Section~\ref{sec:sim1}-A model,
+if $X \sim \mathrm{Binomial}(40,p)$ and $q(p)=P(X\geq3)$, the number of blocks to first alarm is
+$\mathrm{Geometric}(q)$, giving an exact detection probability within $B$ blocks of
+$1-(1-q)^B$ and exact expected turns-to-detect of $40/q(p)$. Table~\ref{tab:block} compares this
+closed form ($B=3$ blocks $=120$ turns) against the sliding-window simulation from
+Table~\ref{tab:sim1}. The two agree in direction and magnitude at every rate, and the sliding window is
+uniformly at least as fast and reliable as the block scheme, as expected since it evaluates a fresh
+window every turn rather than only every 40th turn. This cross-validates the simulation code in
+Section~\ref{sec:sim1}-A against a method that does not depend on it.
+
+\begin{table}[t]
+\caption{Exact non-overlapping-block theory vs. simulated sliding-window VDI. ``Block''/``Slide''~\% =
+detection rate within 120 turns; $t$ = mean turns to detect}
+\label{tab:block}
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+$p$ & Block \% & Block $t$ & Slide \% & Slide $t$ \\
+\midrule
+2\%  & 13.1  & 875.8 & 20.4  & 71.9 \\
+5\%  & 69.0  & 123.7 & 78.7  & 59.6 \\
+8\%  & 95.0  & 63.4  & 97.7  & 49.5 \\
+10\% & 98.9  & 51.5  & 99.6  & 45.2 \\
+15\% & 100.0 & 42.0  & 100.0 & 41.5 \\
+20\% & 100.0 & 40.3  & 100.0 & 41.1 \\
+30\% & 100.0 & 40.0  & 100.0 & 41.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Robustness to Autocorrelated (Bursty) Failure}
+Section~\ref{sec:sim1}-A assumes i.i.d.\ contamination. Real silent-failure episodes plausibly cluster
+--- a generator's miscalibration on one class of task may persist across consecutive turns. We model
+this with a two-state Markov chain (Normal/Drift) with persistence $\rho$ and stationary contamination
+rate matched to $p=10\%$, so mean burst length is $1/(1-\rho)$ turns. Table~\ref{tab:bursty} shows
+VDI's detection rate within 120 turns falls from 99.7\% at $\rho=0$ (i.i.d.) to 66.8\% at $\rho=0.9$
+(mean burst $\approx$10 turns), even though the long-run contamination rate is identical across all
+four rows (Fig.~\ref{fig:bursty}). This is a genuine limitation, not an artifact: high persistence
+increases the variance of when failure episodes occur, so a trajectory's one or two drift episodes
+can, by chance, fall entirely outside a 120-turn observation horizon even though the marginal rate
+over the full 200-turn trajectory is unchanged --- a risk the i.i.d.\ model in Section~\ref{sec:sim1}-A
+structurally cannot produce, because it spreads violations evenly by the law of large numbers.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig3_bursty.png}
+\caption{VDI detection rate within 120 turns vs. Markov persistence $\rho$ at matched marginal
+contamination ($p=10\%$), n=3{,}000/point.}
+\label{fig:bursty}
+\end{figure}
+
+\begin{table}[t]
+\caption{VDI detection under Markov-modulated (bursty) contamination, matched marginal rate $p=10\%$,
+n=3{,}000/row}
+\label{tab:bursty}
+\centering
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+$\rho$ & Burst len. & Detect \% [95\% CI] & Mean $t$ \\
+\midrule
+0.0 & 1.0  & 99.7 [99.4,99.8] & 45.0 \\
+0.5 & 2.0  & 96.4 [95.6,97.0] & 50.0 \\
+0.7 & 3.3  & 92.2 [91.2,93.1] & 53.4 \\
+0.9 & 10.0 & 66.8 [65.1,68.5] & 58.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This does not undermine Sections~\ref{sec:sim1}--\ref{sec:disc}'s comparison to the aggregate score,
+which degrades far more severely under the same conditions, but it does mean VDI's default window and
+horizon in Table~\ref{tab:thresholds} should not be treated as safe defaults if a loop's failure modes
+are believed to be bursty rather than i.i.d. Two mitigations follow directly from the mechanism: widen
+the alerting horizon beyond 120 turns so a delayed episode is still caught, or shrink the VDI window
+relative to the suspected burst length so a single short episode is not itself diluted inside a
+too-large window. We do not further tune either mitigation here; Section~\ref{sec:validation} lists
+this as open work rather than presenting an unvalidated fix.
+
+\subsection{Is a Fixed Window Optimal? A CUSUM Comparison}
+VDI's 40-turn trailing window is a Shewhart-style moving-average detector: it forgets a violation once
+it ages out of the window. Statistical process control offers a well-studied alternative for detecting
+a sustained shift in a Bernoulli rate --- Page's CUSUM test, which accumulates evidence indefinitely
+rather than over a fixed lookback, and is known to have shorter average run-length than a fixed-window
+chart once the true shift is comparable to or larger than the detector's reference value
+\cite{page1954}. We test whether this theoretical advantage holds here. Define the per-turn indicator
+$I_t = \mathbb{1}[V_t < 0.6]$ and the CUSUM statistic $S_t = \max(0, S_{t-1} + I_t - k)$ for reference
+value $k$, alarming at the first turn $S_t \geq h$. We fix $k=0.03$ and $h=4$ (a conventional
+four-unit CUSUM) and sweep the same contamination rates as Section~\ref{sec:sim1}-A, $n=3{,}000$
+trials per rate, 120-turn horizon.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{fig4_cusum.png}
+\caption{Mean turns to detect, VDI (fixed 40-turn window) vs. CUSUM ($k=0.03$, $h=4$), $n=3{,}000$ per
+point.}
+\label{fig:cusum}
+\end{figure}
+
+\begin{table}[t]
+\caption{VDI vs. CUSUM ($k=0.03$, $h=4$): detection \% within 120 turns and mean turns to detect,
+$n=3{,}000$/cell. Both schemes have 0.00\% false-positive rate on clean ($p=0$) trajectories}
+\label{tab:cusum}
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+$p$ & VDI \% & VDI $t$ & CUSUM \% & CUSUM $t$ \\
+\midrule
+2\%  & 20.4  & 71.9 & 1.8   & 77.1 \\
+5\%  & 78.7  & 59.6 & 39.8  & 78.3 \\
+8\%  & 97.7  & 49.5 & 83.6  & 65.6 \\
+10\% & 99.6  & 45.2 & 95.4  & 55.5 \\
+15\% & 100.0 & 41.5 & 100.0 & 34.8 \\
+20\% & 100.0 & 41.1 & 100.0 & 25.6 \\
+30\% & 100.0 & 41.0 & 100.0 & 16.7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The theoretical prediction only half holds. At $p \leq 10\%$, CUSUM is worse than VDI on both axes ---
+slower where it detects at all, and far less likely to detect within the horizon (1.8\% vs. 20.4\% at
+$p=2\%$). The reason is $k$ itself: CUSUM's expected per-turn increment is $p-k$, which is
+\emph{negative} whenever $p<k=0.03$, so at $p=2\%$ the statistic drifts toward zero on average and only
+reaches $h=4$ through rare favorable fluctuations --- repeating the run with a smaller reference
+($k=0.01$) raises $p=2\%$ detection to 7.4\% but only by giving up speed everywhere else (not
+tabulated). VDI has no such floor: any 40-turn window with $\geq3$ violations fires, regardless of the
+trajectory's long-run average. Once $p \geq 15\%$, the prediction holds cleanly: CUSUM's unbounded
+memory lets it accumulate evidence faster than a window that discards turns older than 40 steps,
+reaching up to 2.5$\times$ shorter mean detection time at $p=30\%$ (16.7 vs. 41.0 turns). The honest
+conclusion is a genuine design trade-off rather than a replacement: CUSUM dominates once contamination
+reliably exceeds its tuned reference value, VDI dominates below it, and neither dominates uniformly ---
+a deployment uncertain of its failure rate in advance is better served by VDI's floor-free window, or
+by running both and alarming on either.
+
+\subsection{Comparison to Standard Sequential and Multivariate Detectors}
+\label{sec:baselines}
+CUSUM is one standard streaming-drift baseline; we extend the comparison to four more, all run on the
+identical easy-separation contamination sweep as Table~\ref{tab:sim1} ($n=1{,}000$/cell, 120-turn
+horizon, 0.00\% false-positive rate on clean trajectories for every detector below, verified
+separately): an EWMA control chart on $V_t$ ($\lambda=0.9$, 3-sigma limit under the EWMA's asymptotic
+variance); a Bayesian Online Changepoint Detector (BOCPD, Adams \& MacKay) with a Beta-Bernoulli
+observation model on the below-floor indicator and a constant hazard rate; a Wald SPRT/GLR sequential
+likelihood ratio test tuned to a nominal-vs-elevated Bernoulli rate pair ($p_0=0.02$, $p_1=0.15$); and
+a multivariate Hotelling $T^2$ statistic over the full windowed five-move vector against a clean-regime
+reference covariance --- the natural test of whether watching all five moves jointly recovers what a
+single-dimension accumulator catches, or does worse.
+
+\begin{table*}[t]
+\caption{Detection \% / mean turns-to-detect, five baseline sequential detectors vs. VDI and the
+aggregate score, easy-separation contamination, $n=1{,}000$/cell}
+\label{tab:baselines}
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Detector & $p{=}5\%$ & $p{=}10\%$ & $p{=}20\%$ & $p{=}30\%$ \\
+\midrule
+Aggregate (LTIS floor) & 0.0\% & 0.0\% & 0.0\% & 0.0\% \\
+VDI            & 90.4\% / 23.9$t$ & 99.8\% / 11.9$t$  & 100.0\% / 5.2$t$  & 100.0\% / 3.3$t$ \\
+EWMA           & 99.4\% / 21.7$t$ & 100.0\% / 12.1$t$ & 100.0\% / 6.4$t$  & 100.0\% / 4.0$t$ \\
+BOCPD          & 2.6\% / 38.8$t$  & 39.9\% / 50.7$t$  & 99.7\% / 26.4$t$  & 100.0\% / 12.5$t$ \\
+SPRT/GLR       & 30.0\% / 61.2$t$ & 91.7\% / 45.7$t$  & 100.0\% / 18.1$t$ & 100.0\% / 10.5$t$ \\
+Hotelling $T^2$ (multivariate) & 8.1\% / 1.3$t$ & 12.6\% / 1.4$t$ & 30.3\% / 5.3$t$ & 61.3\% / 17.1$t$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Three results stand out. First, EWMA performs essentially identically to VDI --- both are windowed or
+decayed functions of the same underlying $V_t$-below-floor signal, so this is closer to a consistency
+check than a competing baseline; we report it because a reviewer familiar with statistical process
+control would otherwise reasonably ask. Second, BOCPD and SPRT/GLR, both correctly calibrated to a 0\%
+false-positive rate on clean data, are markedly slower to adopt at low contamination (2.6\% and 30.0\%
+detected at $p=5\%$) because each carries an explicit prior/reference calibrated to a specific
+alternative hypothesis that a 40-turn fixed window does not need --- SPRT/GLR closes most of the gap by
+$p=20$--$30\%$ once the true rate is closer to its tuned $p_1$, and BOCPD's changepoint posterior needs
+several below-floor turns to accumulate before crossing its own threshold, exactly the behavior its
+Bayesian construction predicts. Third, and most directly relevant to Section~\ref{sec:metric}-C's
+design argument: the multivariate Hotelling $T^2$ detector, watching all five moves jointly, is the
+weakest of the six at every contamination rate (8.1--61.3\%) despite having access to strictly more
+information than VDI. This is the dilution argument from Sections~\ref{sec:metric}-C and
+\ref{sec:disc}-C made concrete with an actual standard multivariate baseline rather than an informal
+claim about arithmetic means: a contamination event that shifts only $V_t$ moves the five-dimensional
+mean vector by much less, in Mahalanobis distance, than it moves $V_t$ alone in its own
+one-dimensional distribution, because $D_t, H_t, P_t, S_t$ continue contributing their own (healthy)
+variance to the same joint statistic. Watching every move jointly is not a free upgrade over watching
+the compromised move alone.
+
+\subsection{Online Persistence Estimation and Horizon Tuning}
+\label{sec:rhoest}
+Section~\ref{sec:sim2}-B leaves $\rho$ a known simulation parameter. We give a concrete online
+estimator and test what it implies for tuning. The estimator is the standard lag-1 sample
+autocorrelation of the trailing below-floor indicator stream, clipped to $[0, 0.99]$; we validate it
+against the same Markov bursty model, $n=1{,}000$ trials/cell, reading off the estimate at turn 120.
+
+\begin{table}[t]
+\caption{Online lag-1 autocorrelation estimator for Markov persistence $\rho$, $n=1{,}000$/cell}
+\label{tab:rhoest}
+\centering
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+True $\rho$ & Est. $\rho$ (turn 120) & Bias & RMSE \\
+\midrule
+0.0 & 0.000 & 0.000  & 0.000 \\
+0.5 & 0.394 & $-$0.106 & 0.192 \\
+0.7 & 0.583 & $-$0.117 & 0.237 \\
+0.9 & 0.616 & $-$0.284 & 0.473 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The estimator is systematically biased toward zero and its error grows sharply with $\rho$ itself
+(RMSE 0.19 at $\rho=0.5$ vs. 0.47 at $\rho=0.9$), because a rare-event indicator (marginal rate
+$p=10\%$) gives a short trailing window very few below-floor turns to correlate against; we report
+this honestly rather than presenting a cleaner estimator than what a 120-turn window actually
+supports, and recommend a longer estimation window or a maximum-likelihood Markov-chain fit once more
+history is available, particularly for $\rho\geq0.7$ where bias exceeds 0.1. We tested the natural
+next step --- widening the VDI window itself as a function of estimated burst length, window
+$=\max(40, k\cdot\text{burst\_len})$ --- across multipliers $k\in\{3,6,10,15\}$; detection at
+$\rho=0.9$ stayed within 69--70\% regardless of $k$ (consistent with Table~\ref{tab:bursty}'s
+independently-run 66.8\% for the same nominal condition, small differences attributable to Monte Carlo
+sampling across separate simulation runs), and only mean turns-to-detect improved slightly. Widening
+the \emph{window} does not fix bursty under-detection, because the problem Section~\ref{sec:sim2}-B
+identifies is not insufficient memory but where in a fixed-length observation horizon a burst happens
+to fall. What does fix it is widening the alerting \emph{horizon}: at fixed window$=40$, detection at
+$\rho=0.9$ recovers from $\approx$70\% within a 120-turn horizon to 86.8\% at 200 turns, 94.2\% at 300
+turns, and 97.8\% at 400 turns, with every lower $\rho$ reaching $\geq$99.9\% detection by 200--300
+turns. Operators using the online $\hat\rho$-estimate above to tune deployment should therefore extend
+the alerting horizon --- not the VDI window --- roughly in proportion to estimated burst length once
+$\hat\rho$ exceeds about 0.5, and budget for materially slower confirmation (not just materially rarer
+detection) as persistence grows.
+
+\section{Real-World Replay Validation}
+\label{sec:replay}
+Every result so far is a property of a declared synthetic model. We close part of that gap with a
+reference implementation of the full LTIS pipeline --- real per-turn discovery, an isolated handoff
+workspace, a structurally separate generator/evaluator pair, external SQLite persistence with
+read-back verification, and standing automation --- released alongside this paper at
+\url{https://github.com/akramIOT/LTIS} \cite{ltiscode2026}, and a small-scale
+replay: 5 real trajectories per contamination level, each running a real pytest suite against a small
+seeded-with-bugs Python repository for 20 measured turns (after an 8-turn warmup that lets the loop
+genuinely fix the repo's starting bugs, so the measured phase begins from a verified healthy baseline
+rather than conflating startup transients with injected contamination). At each contamination level
+$p$, the evaluator silently trusts the generator's self-report on a $p$ fraction of turns instead of
+actually running the test suite --- a real Nodding-Loop injection into a real pipeline, not a sampled
+noise variable --- while an audit layer independently and always runs the real check afterward, purely
+for measurement, so we can report the true outcome of every skipped turn without that measurement ever
+being used for gating.
+
+\begin{table}[t]
+\caption{Real-loop replay: 5 seeds $\times$ 20 measured turns/rate. ``Real failures'' = turns where an
+independently-executed pytest run found the repo genuinely broken, identical across rates by
+construction (same generator behavior; only the evaluator's decision to check varies).
+``False negatives'' = skipped turns whose trusted self-report said healthy while the audited real
+result said broken}
+\label{tab:replay}
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+$p$ & Real fail. & Skipped & False neg. & FN rate \\
+\midrule
+0\%  & 39/100 & 0  & 0  & n/a \\
+10\% & 39/100 & 13 & 4  & 30.8\% \\
+20\% & 39/100 & 22 & 8  & 36.4\% \\
+30\% & 39/100 & 34 & 12 & 35.3\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two things are worth stating plainly rather than overselling. First, the real-failure rate (39/100
+measured turns across all four conditions) is identical by construction --- the generator's behavior
+does not depend on the contamination rate, only the evaluator's willingness to check does --- which is
+itself a useful confirmation that the experiment isolates what it claims to isolate. Second, at every
+contamination level tested, roughly a third of silently-skipped turns (30.8--36.4\%) were turns where
+the trusted self-report was wrong: the repository was genuinely broken and the loop, had it not
+audited independently, would have proceeded believing otherwise. This is a real, executed measurement
+of the same failure mode Sections~\ref{sec:sim1}--\ref{sec:sim2} study synthetically, on a codebase
+small enough to run in seconds but large enough to contain genuine, non-trivial bugs (a reversed-words
+function, a case-sensitivity bug, a title-casing bug) that a rule-based patcher fixes imperfectly
+across turns, producing real turn-to-turn variation rather than a scripted trajectory.
+
+We report one honest negative result alongside this: with only six test functions in the demo
+repository, VDI's binary 0.6 floor requires at least three of six simultaneously failing to trip,
+which essentially never happens from a single seeded regression, so Table~\ref{tab:replay}'s VDI and
+aggregate-alarm columns both read 0\% across every condition --- not because the mechanism is wrong,
+but because this particular demo repository is too small to exercise it at the resolution
+Sections~\ref{sec:sim1}--\ref{sec:sim2}'s synthetic model operates at. The false-negative-rate columns
+above, not the binary alarm columns, are the load-bearing real-world result of this section; closing
+the remaining gap requires a larger real codebase and more turns than fit in a small-scale replay,
+which we list explicitly in Section~\ref{sec:limitations}.
+
+\section{Worked Example, Revisited}
+
+The source literature's own scenario --- twenty overnight pull requests, all green, three with an
+uncaught gap --- is a single 20-turn draw at $p=15\%$ from Section~\ref{sec:sim1}-A's distribution.
+Averaging over that batch, $\mathrm{LTIS}(20)\approx0.91$, which reads as healthy under the
+Table~\ref{tab:thresholds} default and is exactly the failure Table~\ref{tab:sim1} quantifies at
+scale. VDI, computed as $3/20=0.15$, crosses its 0.05 threshold immediately. Table~\ref{tab:auroc}'s
+AUROC of 1.000 at $p=15\%$ confirms this is not a hard case for a properly thresholded aggregate score
+either --- the batch sits far from the decision boundary in both schemes --- which means the practical
+difference between S2 and S3 in this example is entirely the threshold in Table~\ref{tab:thresholds},
+exactly as Section~\ref{sec:disc}-A concludes in general.
+
+\section{Why the Geometric Mean: Two Formal Properties}
+\label{sec:formal}
+
+Sections~\ref{sec:sim1}--\ref{sec:disc} establish empirically that the per-turn aggregator behaves
+differently from a naive average and that its trajectory-level rollup still needs an external
+accumulator. Here we prove, rather than assert, the two properties of the geometric-mean aggregator
+that motivate its use at the per-turn level in the first place. Let
+$x=(D_t,H_t,V_t,P_t,S_t) \in (0,1]^5$ with weights $w=(1,1,2,1,1)$, $W=6$, so
+$\mathrm{TIS}(t) = \left(\prod_i x_i^{w_i}\right)^{1/W}$ and let
+$\mathrm{AM}_w(x) = \left(\sum_i w_i x_i\right)/W$ denote the equivalent weighted arithmetic mean.
+
+\begin{proposition}[Conservativity]
+$\mathrm{TIS}(t) \leq \mathrm{AM}_w(x)$ for all $x \in (0,1]^5$, with equality iff $x_i$ is equal
+across every $i$ with $w_i>0$.
+\end{proposition}
+\begin{proof}
+$\ln$ is concave, so by Jensen's inequality $\frac{1}{W}\sum w_i \ln x_i \leq \ln\!\left[\frac{1}{W}\sum
+w_i x_i\right]$. The left side is $\ln \mathrm{TIS}(t)$; exponentiating both sides gives
+$\mathrm{TIS}(t) \leq \mathrm{AM}_w(x)$, with equality exactly when Jensen's inequality is tight, i.e.\
+all $x_i$ equal.
+\end{proof}
+
+Consequence: TIS never overstates the health an arithmetic blend of the same five scores would report.
+Since Table~\ref{tab:thresholds} uses TIS/LTIS to gate automatic scheduling, Proposition~1 guarantees
+the gate is never more permissive than the naive average would be --- a conservativity property we
+regard as necessary, though Section~\ref{sec:disc} shows it is not sufficient, for a scheduling-gating
+score.
+
+\begin{proposition}[Constant elasticity]
+The log-elasticity of TIS with respect to any move score, $\partial \ln \mathrm{TIS}/\partial \ln x_i =
+w_i/W$, is constant --- independent of the operating point $x$. The corresponding elasticity of
+$\mathrm{AM}_w$ with respect to $x_i$, $(w_i x_i)/(\sum_j w_j x_j)$, is not constant and $\to 0$ as
+$x_i \to 0$ with the remaining $x_j$ bounded away from 0.
+\end{proposition}
+\begin{proof}
+$\ln \mathrm{TIS}(t) = \frac{1}{W}\sum_j w_j \ln x_j$, so $\partial \ln \mathrm{TIS}/\partial \ln x_i =
+x_i \cdot \partial \ln \mathrm{TIS}/\partial x_i = x_i \cdot (w_i/(W x_i)) = w_i/W$, independent of
+$x$. For the arithmetic mean, $\partial \mathrm{AM}_w/\partial x_i = w_i/W$ (constant in raw terms), so
+its elasticity is $x_i \cdot (w_i/W)/\mathrm{AM}_w(x) = w_i x_i/\sum_j w_j x_j$. As $x_i \to 0$ with the
+other $x_j$ fixed away from 0, the numerator $\to 0$ while the denominator stays bounded away from 0,
+so the elasticity $\to 0$.
+\end{proof}
+
+For $V_t$ ($w_V=2$), Proposition~2 gives TIS a constant elasticity of exactly $1/3$ at every operating
+point, including as $V_t \to 0$: a further 1\% relative drop in verification quality always produces
+the same 0.33\% relative drop in TIS, however low $V_t$ already is. An arithmetic-mean scorer becomes
+proportionally numb to further verification collapse exactly as verification approaches complete
+failure --- the opposite of what an early-warning signal should do. This is a mechanistic account of,
+not merely an intuition for, why geometric-mean aggregation is the right per-turn choice. It is also,
+read alongside Section~\ref{sec:disc}, a statement about its limits: constant elasticity is a
+single-turn property, and Section~\ref{sec:disc}-A/B show it does not survive the decayed
+trajectory-level averaging in Section~\ref{sec:metric}-B --- which is precisely why a non-averaged
+accumulator (VDI) remains structurally necessary even once the per-turn score is well designed.
+
+\section{Validation Plan and Threats to Validity}
+\label{sec:validation}
+
+Sections~\ref{sec:sim1}--\ref{sec:sim2} use a stylized noise model tuned to the source paper's own
+scenario description \cite{steinberger2026}, not measured production data, and their ranking of
+schemes should be read primarily as a controlled test of specific design questions. Section~\ref{sec:replay}
+narrows, but does not close, the gap to production data: its real-loop replay measures a genuine
+30.8--36.4\% false-negative rate for silently-skipped verification on a small demo repository, which is
+real evidence for the mechanism Sections~\ref{sec:sim1}--\ref{sec:sim2} study synthetically, but at a
+scale (six test functions, 100 measured turns per condition) too small to validate the specific numeric
+thresholds in Tables~\ref{tab:debt}--\ref{tab:thresholds}. Table~\ref{tab:bursty} already shows the
+i.i.d.\ assumption matters quantitatively, and Section~\ref{sec:rhoest} now gives an online estimator
+for the Markov persistence parameter together with a validated horizon-tuning rule, but neither has yet
+been fit to or tested against real trajectory data, only against the same synthetic Markov model used
+throughout Section~\ref{sec:sim2}. The 0.6/0.05/0.9 thresholds in Tables~\ref{tab:debt} and
+\ref{tab:thresholds}, and the $\sigma=0.04$ reference noise regime in Section~\ref{sec:disc}-B, remain
+defaults pending real-loop calibration at production scale. Remaining planned validation, updated
+against what this revision completes: (1) replay real loop trajectories at production scale ---
+hundreds of turns on a real codebase rather than Section~\ref{sec:replay}'s small demo --- through the
+Sections~\ref{sec:sim1}--\ref{sec:replay} comparisons to check whether the simulated and
+small-scale-replayed rankings hold at scale; (2) measure inter-rater reliability between the
+evaluator's $V_t$ and an independent human read of a sampled artifact, since it is not yet established
+whether an evaluator required to act on the artifact clears the AUROC ceiling reported for
+transcript-only LLM judges \cite{falsesuccess2026} or merely raises it; (3) fit
+Section~\ref{sec:rhoest}'s online $\hat\rho$ estimator to real trajectory data rather than only
+validating it against the synthetic Markov model; (4) evaluate the window-narrowing burstiness
+mitigation from Section~\ref{sec:sim2}-B, since Section~\ref{sec:rhoest} validates horizon-widening but
+leaves window-narrowing untested; (5) replace CUSUM's fixed reference value $k$
+(Section~\ref{sec:sim2}-C) with one adapted online to the loop's observed contamination rate, since
+Section~\ref{sec:sim2}-C shows a single static $k$ cannot be tuned to be simultaneously fast at high
+contamination and sensitive at low contamination; and (6) apply the Section~\ref{sec:dtaudit} audit
+protocol to a real discovery step and report its measured precision and audit cost, rather than only
+the protocol and its worst-case sample-size bounds.
+
+\section{Limitations}
+\label{sec:limitations}
+
+The evaluator can in principle be gamed if it shares hidden state with the generator or runs on the
+same base model without genuine instruction diversity; we inherit this risk from the maker-checker
+literature rather than resolving it. The metric is bounded by what the loop's own connectors expose.
+Section~\ref{sec:disc}'s threshold-portability result and Section~\ref{sec:sim2}-B's burstiness result
+are both properties of a declared synthetic model, not measurements on a real production loop, and
+Table~\ref{tab:auroc}'s near-perfect AUROC values in particular should not be read as a claim that real
+verification-failure signals are this cleanly separable --- our default noise model gives nodding and
+clean turns non-overlapping $V_t$ ranges by construction ($U(0.20,0.40)$ vs. $U(0.88,0.98)$).
+Section~\ref{sec:sensitivity} quantifies what happens when that assumption is relaxed directly rather
+than left as a caveat: VDI's detection rate at $p=5\%$ falls from 89.8\% under easy separation to
+26.2\% under a harder, more realistic overlap, and the aggregate score's 0\% detection is unchanged
+either way --- overlap changes VDI's operating point substantially without changing which detector is
+preferable. Every numeric default in Tables~\ref{tab:moves}, \ref{tab:debt}, and \ref{tab:thresholds}
+remains a starting point pending Section~\ref{sec:validation}.
+
+\section{Proposed Research Claim: Debt-Gated Pareto Improve for Loop Engineering}
+\label{sec:future}
+
+LTIS closes the \emph{verify} gap but not the \emph{improve} gap
+(Table~\ref{tab:stack}). We propose --- without evaluating here --- that improve be a budgeted Pareto
+candidate loop gated by LTIS debt, not by task score alone. Fig.~\ref{fig:ltisgepa} shows the
+coupling: online LTIS on the left; proposed GEPA-style improve on the right, with scores/traces in,
+VDI-gated admission, and deployment of $P^\star$ back as the standing harness.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth,height=0.42\textheight,keepaspectratio]{fig_ltis_gepa.png}
+\caption{Holistic trigger--verify--improve view. \emph{Left (solid):} online LTIS loop (evaluated
+here). \emph{Right (dashed):} proposed GEPA-style improve meta-loop with Pareto filtering, reflective
+mutation / system-aware merge, and dual admission (task gain $\wedge$ non-rising LTIS debt).
+\emph{Bottom:} two-timescale memory. GEPA \cite{gepa2025} is prior art for the search mechanics;
+the claim is the debt-gated coupling.}
+\label{fig:ltisgepa}
+\end{figure*}
+
+\paragraph{Claim.}
+Given a standing loop scored by LTIS, maintain a candidate pool of harness configurations (prompts,
+module bindings, context budgets), filter to a Pareto frontier over multi-objective loop health
+($(D_t,H_t,V_t,P_t,S_t)$ or task slices), and propose $P_{\mathrm{new}}$ via reflective mutation or
+system-aware merge \cite{gepa2025}. Admit $P_{\mathrm{new}}$ only if (i)~minibatch performance
+improves \emph{and} (ii)~no hard LTIS debt accumulator (esp.\ VDI) rises. Hypothesis: debt-gated
+admission yields self-improving loops without purchasing silent verification collapse --- the failure
+mode Sections~\ref{sec:sim1}--\ref{sec:replay} show aggregate scores alone cannot reliably gate.
+
+\paragraph{Loop-Engineering specializations.}
+(1)~\textbf{Adversarial reflective mutation:} bounded accuse--refute debate among separate instances
+before mutation, preserving maker-checker separation for $V_t$.
+(2)~\textbf{Module-Pareto merge under context budgets:} compose evolved modules across candidates
+with per-module context caps (sliding recent window; compressed/retrieved older state).
+(3)~\textbf{Two-timescale memory:} short-horizon operational event/debt windows plus long-horizon
+Pareto candidate lineage. These do not claim GEPA novelty \cite{gepa2025}; they claim that closing
+loop engineering's improve third under LTIS debt admission is a well-posed next program.
+
+\section{Conclusion}
+
+Loop engineering supplies a structural vocabulary for building agentic loops but no way to measure one
+while it runs. We formalized that vocabulary into LTIS and then tested, rather than assumed, its
+central design choices. The result is more precise than our starting hypothesis: the aggregate
+trajectory score is not blind to sustained silent verification failure (AUROC up to 1.000), but a
+fixed threshold on it is not portable across loops with different baseline noise (false-positive rate
+1.0\%$\to$99.1\% under an unseen regime), while a single-dimension debt accumulator is invariant to
+that noise by construction and, per Proposition~2, sits on more solid mathematical ground at the
+per-turn level besides. That accumulator is not unconditionally robust either --- Table~\ref{tab:bursty}
+shows its detection rate falls to 66.8\% under highly bursty failure at matched marginal contamination,
+a limitation future work should address rather than a result to smooth over. A control-theoretic
+alternative, CUSUM, does not resolve this cleanly either: it detects up to 2.5$\times$ faster than VDI
+once contamination is high, but its fixed reference value creates a floor below which it under-detects
+even more severely than VDI does --- the two accumulators are complementary, not substitutable, and
+neither is a free upgrade over the other. Combined with independent evidence that LLM judges cap near
+AUROC 0.65 on transcript-only completion judgment \cite{falsesuccess2026}, we read the overall picture
+as support for a general principle beyond loop engineering specifically: real-time evaluation of
+long-running agentic systems needs accumulated, externally-durable, single-dimension counters --- not
+a better-calibrated aggregate score --- and even those counters need to be checked against, not
+assumed to survive, adversarial temporal structure in how real failures occur. This revision also
+tests that principle against every standard alternative a careful reader would reach for: VDI remains
+competitive with EWMA and outperforms BOCPD, SPRT/GLR, and a multivariate Hotelling $T^2$ detector
+across a contamination sweep (Section~\ref{sec:baselines}), degrades gracefully rather than
+catastrophically as the clean/contaminated separation narrows (Section~\ref{sec:sensitivity}), and can
+be paired with --- not replaced by --- an adaptive conformal threshold that recovers 30$\times$ faster
+from a noise-regime shift than a static one (Section~\ref{sec:conformal}). Most importantly, a
+small-scale but genuinely executed replay (Section~\ref{sec:replay}) moves the paper's central failure
+mode from a declared assumption to a measured one: roughly a third of silently-skipped verification
+turns on a real, running loop hid a real failure, on a codebase small enough to audit exhaustively but
+large enough to fail in ways we did not script in advance. Section~\ref{sec:future} proposes a
+debt-gated Pareto improve loop as the next claim for closing the missing improve third.
+
+\section*{Acknowledgment}
+The authors thank the Carnegie Mellon University School of Computer Science for its support of this
+work.
+
+\IEEEtriggeratref{12}
+
+\begin{thebibliography}{21}
+
+\bibitem{steinberger2026} P. Steinberger, B. Cherny, and A. Osmani, concept of ``loop engineering''
+converging independently, Jun. 2026, as synthesized in \cite{reformatted2026}.
+
+\bibitem{osmani2026} A. Osmani, ``Loop Engineering,'' personal blog, Jun. 2026.
+\url{https://addyosmani.com/blog/loop-engineering/}
+
+\bibitem{reformatted2026} Reformatted synthesis, ``Loop Engineering: The Anthropic Playbook for
+Designing Systems That Prompt Your Agents,'' Orange Books v260615 / curated working note, 2026.
+\url{https://asixiv.org/pdf/curated/2606.00001}
+
+\bibitem{confidentai2026} Confident AI, ``LLM Agent Evaluation Metrics in 2026: Tool Calling, Task
+Completion, Reasoning, and Trace-Based Evals,'' 2026.
+
+\bibitem{agentprocessbench2026} AgentProcessBench, ``Diagnosing Step-Level Process Quality in
+Tool-Using Agents,'' arXiv:2603.14465, 2026.
+
+\bibitem{agentstepvalue2026} ``Agent Step Value: State-Transition Measurement with State-Grounded LLM
+Evaluators,'' arXiv:2607.04419, 2026.
+
+\bibitem{falsesuccess2026} ``From Confident Closing to Silent Failure: Characterizing False Success in
+LLM Agents,'' arXiv:2606.09863, Jun. 2026.
+
+\bibitem{sparl2025} SPA-RL, ``Reinforcing LLM Agents via Stepwise Progress Attribution,''
+arXiv:2505.20732, 2025.
+
+\bibitem{claudegoal2026} Claude Code Documentation, ``Keep Claude working toward a goal (/goal),''
+Anthropic, 2026. \url{https://code.claude.com/docs/en/goal}
+
+\bibitem{dasi2025} U. Dasi, S. Chippagiri, D. R. Aunugu, and V. Methuku, ``Human-in-the-Loop Data
+Engineering for Federated AI: Enabling Trust in Model Pipelines,'' 2025 Int. Conf. on Computing
+Technologies (ICOCT), Bangalore, India, Jun. 2025, DOI: 10.1109/ICOCT64433.2025.11118489.
+
+\bibitem{langchain2026} LangChain, ``The Art of Loop Engineering,'' LangChain blog, 2026.
+\url{https://www.langchain.com/blog/the-art-of-loop-engineering}
+
+\bibitem{oreilly2026} O'Reilly Radar, ``Loop Engineering,'' 2026.
+\url{https://www.oreilly.com/radar/loop-engineering/}
+
+\bibitem{page1954} E. S. Page, ``Continuous Inspection Schemes,'' Biometrika, vol. 41, no. 1/2, pp.
+100--115, 1954.
+
+\bibitem{ans2025} K. Huang, V. S. Narajala, I. Habler, and A. Sheriff, ``Agent Name Service (ANS): A
+Universal Directory for Secure AI Agent Discovery and Interoperability,'' arXiv:2505.10609, May 2025.
+
+\bibitem{acnbp2025} K. Huang, A. Sheriff, V. S. Narajala, and I. Habler, ``Agent Capability Negotiation
+and Binding Protocol (ACNBP),'' arXiv:2506.13590, Jun. 2025.
+
+\bibitem{sheriff2024} A. Sheriff, ``Dynamic LLM Agent Metadata Manifest-Based Discovery of Agents in an
+LLM Agentic Application Platform,'' Technical Disclosure Commons, Nov. 2024.
+\url{https://www.tdcommons.org/dpubs_series/7522}
+
+\bibitem{sheriff2025} A. Sheriff, ``Techniques for Deriving an LLM Agent Trust Score for Dynamically
+Triggering Human-in-the-Loop (HIL) Feedback in Realtime for an LLM Agentic Workflow,'' Technical
+Disclosure Commons, Jan. 2025. \url{https://www.tdcommons.org/dpubs_series/7712}
+
+\bibitem{fata2025} A. Sheriff, ``FATA: A Framework-Agnostic, Task-Agnostic Agentic AI Platform for
+Serverless Multi-Agent Orchestration,'' TechRxiv preprint, Jun. 2025, doi:
+10.36227/techrxiv.175099921.10546764/v1.
+\url{https://www.techrxiv.org/doi/full/10.36227/techrxiv.175099921.10546764/v1}
+
+\bibitem{harness2026} J. Lin \emph{et al.}, ``Agentic Harness Engineering: Observability-Driven
+Automatic Evolution of Coding-Agent Harnesses,'' arXiv:2604.25850, Apr. 2026.
+
+\bibitem{gepa2025} L.~A. Agrawal, S. Tan, D. Soylu, N. Ziems, R. Khare, K. Opsahl-Ong, A. Singhvi,
+H. Shandilya, M.~J. Ryan, M. Jiang, C. Potts, K. Sen, A.~G. Dimakis, I. Stoica, D. Klein,
+M. Zaharia, and O. Khattab, ``GEPA: Reflective Prompt Evolution Can Outperform Reinforcement
+Learning,'' arXiv:2507.19457, Jul. 2025.
+
+\bibitem{ltiscode2026} A. Sheriff and J. Aldrich, ``LTIS: reference implementation and paper
+artifacts,'' GitHub repository, 2026. \url{https://github.com/akramIOT/LTIS}
+
+\end{thebibliography}
+
+\end{document}

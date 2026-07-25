@@ -1,0 +1,6 @@
+# Core loop: stdlib only (sqlite3, subprocess, json, hashlib) -- zero setup.
+pytest>=7.0
+
+# Optional:
+matplotlib>=3.5   # for `python analyze_results.py --plot`
+# anthropic>=0.34 # only needed if you swap in ltis.generator.AnthropicGenerator
