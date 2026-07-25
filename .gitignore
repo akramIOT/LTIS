@@ -11,25 +11,34 @@ venv/
 .env
 
 # LTIS runtime artifacts
-LTIS-code/*.db
-LTIS-code/**/*.db
-LTIS-code/.pytest_cache/
-**/ltis_run.db
+*.db
+.pytest_cache/
+ltis_run.db
 
-# LaTeX build debris (keep PDFs that are paper deliverables)
-*.aux
-*.log
-*.out
-*.toc
-*.fls
-*.fdb_latexmk
-*.synctex.gz
-*.bbl
-*.blg
-
-# Unrelated / local-only materials (not LTIS paper artifacts)
-Human-in-the_-Loop_Data_Engineering_for_Federated_AI_Enabling_Trust_in_model_Pipelines.pdf
-KISS_SORCAR.pdf
-Stanford Agentic Reviewer - View Review.pdf
-LTIS_overleaf_package.zip
-LTIS_research_notes.docx
+# Paper / IEEE artifacts (kept locally; not published in this repo)
+*.tex
+*.pdf
+*.png
+*.svg
+*.docx
+*.zip
+main.aux
+main.log
+main.out
+main.fls
+main.fdb_latexmk
+LTIS_overleaf_package/
+scripts/
+build_research_summary.py
+build_tech_spec.py
+fig_*/
+fig_*
+sim_figure*
+loop_engineering*
+LTIS_loop*
+LTIS_trajectory*
+LTIS_research*
+Human-in-the_*
+KISS_*
+Stanford*
+LTIS-code/
